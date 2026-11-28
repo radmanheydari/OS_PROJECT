@@ -4,6 +4,7 @@
 #include "riscv.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "pinfo.h"
 #include "defs.h"
 
 struct cpu cpus[NCPU];
@@ -700,4 +701,46 @@ procdump(void)
     printk("%d %s %s", p->pid, state, p->name);
     printk("\n");
   }
+}
+
+// Copy info about up to max in-use processes to the user array at uaddr.
+// Returns the number of entries written, or -1 on error.
+int
+kgetprocs(uint64 uaddr, int max)
+{
+  struct proc *p, *cp = myproc();
+  struct pinfo *tmp;
+  int n = 0;
+
+  if (max <= 0 || uaddr == 0)
+    return -1;
+
+  // A page-sized buffer: NPROC * sizeof(struct pinfo) is too big for
+  // the small kernel stack, so take a page from the allocator.
+  tmp = kalloc();
+  if (tmp == 0)
+    return -1;
+
+  acquire(&wait_lock); // protects p->parent; taken before p->lock, like kwait
+  for (p = proc; p < &proc[NPROC] && n < max; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED) {
+      tmp[n].pid = p->pid;
+      tmp[n].ppid = p->parent ? p->parent->pid : 0; // init has no parent
+      tmp[n].state = p->state;
+      tmp[n].sz = p->sz;
+      safestrcpy(tmp[n].name, p->name, sizeof(tmp[n].name));
+      n++;
+    }
+    release(&p->lock);
+  }
+  release(&wait_lock);
+
+  // copyout may block, so do it with no locks held.
+  if (n > 0 && copyout(cp->pagetable, cp->sz, uaddr, (char *)tmp,
+                       n * sizeof(struct pinfo)) < 0)
+    n = -1;
+
+  kfree(tmp);
+  return n;
 }
