@@ -109,14 +109,6 @@ allocpid()
 static struct proc *
 allocproc(void)
 {
-
-  burst_time = 2;
-  confidence = 50;
-  queue_level = 3;
-  queue_entry_time = ticks;
-  waiting_time = 0;
-  quantum_ticks = 0;
-  
   struct proc *p;
 
   for (p = proc; p < &proc[NPROC]; p++) {
@@ -132,6 +124,13 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+
+    p->burst_time = 2;
+    p->confidence = 50;
+    p->queue_level = 3;
+    p->queue_entry_time = 0;
+    p->waiting_time = 0;
+    p->quantum_ticks = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
