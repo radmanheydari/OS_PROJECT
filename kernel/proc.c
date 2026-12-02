@@ -109,6 +109,14 @@ allocpid()
 static struct proc *
 allocproc(void)
 {
+
+  burst_time = 2;
+  confidence = 50;
+  queue_level = 3;
+  queue_entry_time = ticks;
+  waiting_time = 0;
+  quantum_ticks = 0;
+  
   struct proc *p;
 
   for (p = proc; p < &proc[NPROC]; p++) {

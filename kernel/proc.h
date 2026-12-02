@@ -80,6 +80,16 @@ enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
 // Per-process state
 struct proc {
+  int queue_level;
+
+  uint queue_entry_time;
+  uint waiting_time;
+
+  int burst_time;
+  int confidence;
+
+  int quantum_ticks;
+
   struct spinlock lock;
 
   // p->lock must be held when using these:
