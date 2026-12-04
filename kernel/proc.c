@@ -221,6 +221,12 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
   uvmfree(pagetable, sz);
 }
 
+static uint
+get_ticks(void)
+{
+  return ticks;
+}
+
 // Set up first user process.
 void
 userinit(void)
@@ -231,6 +237,11 @@ userinit(void)
   initproc = p;
 
   p->cwd = namei("/");
+
+  p->queue_level = 1;
+  p->queue_entry_time = get_ticks();
+  p->waiting_time = 0;
+  p->quantum_ticks = 0;
 
   p->state = RUNNABLE;
 
@@ -305,7 +316,14 @@ kfork(void)
   release(&wait_lock);
 
   acquire(&np->lock);
+
+  np->queue_level = 3;
+  np->queue_entry_time = get_ticks();
+  np->waiting_time = 0;
+  np->quantum_ticks = 0;
+
   np->state = RUNNABLE;
+
   release(&np->lock);
 
   return pid;
