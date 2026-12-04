@@ -182,5 +182,11 @@ void            virtio_disk_init(void);
 void            virtio_disk_rw(struct buf *, int);
 void            virtio_disk_intr(void);
 
+uint get_ticks(void);
+
 // number of elements in fixed-size array
 #define NELEM(x) (sizeof(x) / sizeof((x)[0]))
+
+#define QUEUE_HIGH 1
+#define QUEUE_MEDIUM 2
+#define QUEUE_LOW 3

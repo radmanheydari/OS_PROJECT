@@ -129,6 +129,13 @@ kexec(char *path, char **argv)
       last = s + 1;
   safestrcpy(p->name, last, sizeof(p->name));
 
+  if (strncmp(p->name, "sh", 3) == 0) {
+    p->queue_level = QUEUE_HIGH;
+    p->queue_entry_time = get_ticks();
+    p->waiting_time = 0;
+    p->quantum_ticks = 0;
+  }
+
   // Commit to the user image.
   oldpagetable = p->pagetable;
   p->pagetable = pagetable;

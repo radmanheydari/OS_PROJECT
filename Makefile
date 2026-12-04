@@ -56,6 +56,18 @@ QEMU = qemu-system-riscv64
 MIN_QEMU_VERSION = 7.2
 
 CC = $(TOOLPREFIX)gcc
+
+# Scheduler selection
+SCHEDULER ?= RR
+
+ifeq ($(SCHEDULER),MLFQ)
+CFLAGS += -DSCHEDULER_MLFQ
+else ifeq ($(SCHEDULER),CFS)
+CFLAGS += -DSCHEDULER_CFS
+else
+CFLAGS += -DSCHEDULER_RR
+endif
+
 LD = $(TOOLPREFIX)ld
 OBJCOPY = $(TOOLPREFIX)objcopy
 OBJDUMP = $(TOOLPREFIX)objdump

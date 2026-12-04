@@ -6,6 +6,20 @@
 #include "proc.h"
 #include "defs.h"
 
+// MLFQ configuration
+
+#define RR_QUANTUM 5
+#define AGING_THRESHOLD 800
+
+static struct spinlock random_lock;
+
+static void
+random_init(void)
+{
+  initlock(&random_lock, "random");
+}
+
+
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
@@ -47,6 +61,9 @@ proc_mapstacks(pagetable_t kpgtbl)
 void
 procinit(void)
 {
+
+  random_init();
+
   struct proc *p;
 
   initlock(&pid_lock, "nextpid");
@@ -175,6 +192,13 @@ freeproc(struct proc *p)
   p->killed = 0;
   p->xstate = 0;
   p->state = UNUSED;
+  // Reset MLFQ scheduling information.
+  p->queue_level = 3;
+  p->queue_entry_time = 0;
+  p->waiting_time = 0;
+  p->burst_time = 2;
+  p->confidence = 50;
+  p->quantum_ticks = 0;
 }
 
 // Create a user page table for a given process, with no user memory,
@@ -221,7 +245,7 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
   uvmfree(pagetable, sz);
 }
 
-static uint
+uint
 get_ticks(void)
 {
   return ticks;
@@ -457,38 +481,51 @@ scheduler(void)
   struct cpu *c = mycpu();
 
   c->proc = 0;
+
   for (;;) {
-    // The most recent process to run may have had interrupts
-    // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
     intr_on();
     intr_off();
 
     int found = 0;
+    int highest_queue = QUEUE_LOW + 1;
+
+    // First pass: find the highest-priority queue
+    // that contains at least one RUNNABLE process.
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
-      if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
 
-        // Don't re-enable interrupts on release.
-        mycpu()->intena = 0;
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
+      if (p->state == RUNNABLE &&
+          p->queue_level < highest_queue) {
+        highest_queue = p->queue_level;
       }
+
       release(&p->lock);
     }
+
+    // Second pass: run a process from that queue.
+    if (highest_queue <= QUEUE_LOW) {
+      for (p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+
+        if (p->state == RUNNABLE &&
+            p->queue_level == highest_queue) {
+
+          p->state = RUNNING;
+          c->proc = p;
+
+          swtch(&c->context, &p->context);
+
+          mycpu()->intena = 0;
+          c->proc = 0;
+
+          found = 1;
+        }
+
+        release(&p->lock);
+      }
+    }
+
     if (found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
     }
   }
