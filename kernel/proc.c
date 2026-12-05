@@ -20,6 +20,24 @@ random_init(void)
 }
 
 
+static uint random_seed = 1;
+
+uint
+random_100(void)
+{
+  uint result;
+
+  acquire(&random_lock);
+
+  random_seed = 1664525U * random_seed + 1013904223U;
+
+  result = random_seed % 100;
+
+  release(&random_lock);
+
+  return result;
+}
+
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
@@ -251,6 +269,62 @@ get_ticks(void)
   return ticks;
 }
 
+void
+mlfq_age_processes(void)
+{
+  struct proc *p;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+
+    if (p->state == RUNNABLE) {
+      p->waiting_time++;
+
+      if (p->waiting_time >= AGING_THRESHOLD) {
+
+        if (p->queue_level == QUEUE_LOW) {
+          p->queue_level = QUEUE_MID;
+        }
+        else if (p->queue_level == QUEUE_MID) {
+          p->queue_level = QUEUE_HIGH;
+        }
+
+        p->waiting_time = 0;
+        p->queue_entry_time = get_ticks();
+      }
+    }
+
+    release(&p->lock);
+  }
+}
+
+int
+mlfq_timer_should_yield(void)
+{
+  struct proc *p = myproc();
+  int should_yield = 1;
+
+  if (p == 0)
+    return 1;
+
+  acquire(&p->lock);
+
+  if (p->queue_level == QUEUE_HIGH) {
+    p->quantum_ticks++;
+
+    if (p->quantum_ticks < RR_QUANTUM)
+      should_yield = 0;
+  }
+  else if (p->queue_level == QUEUE_LOW) {
+    // Queue 3 is non-preemptive.
+    should_yield = 0;
+  }
+
+  release(&p->lock);
+
+  return should_yield;
+}
+
 // Set up first user process.
 void
 userinit(void)
@@ -480,17 +554,19 @@ scheduler(void)
   struct proc *p;
   struct cpu *c = mycpu();
 
+  // Remember the last process selected from Queue 1.
+  static int rr_last[NCPU];
+
   c->proc = 0;
 
   for (;;) {
     intr_on();
     intr_off();
 
-    int found = 0;
     int highest_queue = QUEUE_LOW + 1;
+    struct proc *selected = 0;
 
-    // First pass: find the highest-priority queue
-    // that contains at least one RUNNABLE process.
+    // Pass 1: Find the highest-priority nonempty queue.
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
 
@@ -502,30 +578,131 @@ scheduler(void)
       release(&p->lock);
     }
 
-    // Second pass: run a process from that queue.
+    // Pass 2: Select exactly one process.
     if (highest_queue <= QUEUE_LOW) {
+
+      if (highest_queue == QUEUE_HIGH) {
+        // Queue 1: Round Robin.
+        // Start searching after the previously selected process.
+        for (int offset = 1; offset <= NPROC; offset++) {
+          int i = (rr_last[cpuid()] + offset + NPROC) % NPROC;
+          p = &proc[i];
+
+          acquire(&p->lock);
+
+          if (p->state == RUNNABLE &&
+              p->queue_level == QUEUE_HIGH) {
+            selected = p;
+            rr_last[cpuid()] = i;
+            break;
+          }
+
+          release(&p->lock);
+        }
+      } else if (highest_queue == QUEUE_MID) {
+      // Queue 2: Approximate SJF.
+
+      struct proc *candidates[NPROC];
+      int bursts[NPROC];
+      int n = 0;
+
+      // Collect all RUNNABLE processes in Queue 2.
       for (p = proc; p < &proc[NPROC]; p++) {
         acquire(&p->lock);
 
         if (p->state == RUNNABLE &&
-            p->queue_level == highest_queue) {
-
-          p->state = RUNNING;
-          c->proc = p;
-
-          swtch(&c->context, &p->context);
-
-          mycpu()->intena = 0;
-          c->proc = 0;
-
-          found = 1;
+            p->queue_level == QUEUE_MID) {
+          candidates[n] = p;
+          bursts[n] = p->burst_time;
+          n++;
         }
 
         release(&p->lock);
       }
+
+      // Sort candidates by increasing burst_time.
+      for (int i = 1; i < n; i++) {
+        struct proc *temp_proc = candidates[i];
+        int temp_burst = bursts[i];
+
+        int j = i - 1;
+
+        while (j >= 0 && bursts[j] > temp_burst) {
+          candidates[j + 1] = candidates[j];
+          bursts[j + 1] = bursts[j];
+          j--;
+        }
+
+        candidates[j + 1] = temp_proc;
+        bursts[j + 1] = temp_burst;
+      }
+
+      // Check candidates in sorted order.
+      for (int i = 0; i < n; i++) {
+        p = candidates[i];
+
+        acquire(&p->lock);
+
+        if (p->state != RUNNABLE ||
+            p->queue_level != QUEUE_MID) {
+          release(&p->lock);
+          continue;
+        }
+
+        // The last candidate is selected automatically.
+        if (i == n - 1 || random_100() <= p->confidence) {
+          selected = p;
+          break;  // Keep selected process lock acquired.
+        }
+
+        release(&p->lock);
+      }
+      } else if (highest_queue == QUEUE_LOW) {
+        // Queue 3: FCFS.
+        uint earliest_time = 0;
+        int found = 0;
+
+        for (p = proc; p < &proc[NPROC]; p++) {
+          acquire(&p->lock);
+
+          if (p->state == RUNNABLE &&
+              p->queue_level == QUEUE_LOW) {
+
+            if (!found || p->queue_entry_time < earliest_time) {
+              if (selected != 0)
+                release(&selected->lock);
+
+              selected = p;
+              earliest_time = p->queue_entry_time;
+              found = 1;
+              continue;
+            }
+          }
+
+          release(&p->lock);
+        }
+      }
     }
 
-    if (found == 0) {
+    // Run only the selected process.
+    if (selected != 0) {
+      p = selected;
+
+      p->waiting_time = 0;
+
+      if (p->queue_level == QUEUE_HIGH)
+        p->quantum_ticks = 0;
+
+      p->state = RUNNING;
+      c->proc = p;
+
+      swtch(&c->context, &p->context);
+
+      mycpu()->intena = 0;
+      c->proc = 0;
+
+      release(&p->lock);
+    } else {
       asm volatile("wfi");
     }
   }
@@ -563,9 +740,16 @@ void
 yield(void)
 {
   struct proc *p = myproc();
+
   acquire(&p->lock);
+
+  p->waiting_time = 0;
+  p->queue_entry_time = get_ticks();
+
   p->state = RUNNABLE;
+
   sched();
+
   release(&p->lock);
 }
 
@@ -650,6 +834,10 @@ wakeup(void *chan)
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
         p->state = RUNNABLE;
+
+        p->queue_entry_time = get_ticks();
+        p->waiting_time = 0;
+        p->quantum_ticks = 0;
       }
     }
     release(&p->lock);
@@ -762,4 +950,47 @@ procdump(void)
     printk("%d %s %s", p->pid, state, p->name);
     printk("\n");
   }
+}
+
+
+// Copy info about up to max in-use processes to the user array at uaddr.
+// Returns the number of entries written, or -1 on error.
+int
+kgetprocs(uint64 uaddr, int max)
+{
+  struct proc *p, *cp = myproc();
+  struct pinfo *tmp;
+  int n = 0;
+
+  if (max <= 0 || uaddr == 0)
+    return -1;
+
+  // A page-sized buffer: NPROC * sizeof(struct pinfo) is too big for
+  // the small kernel stack, so take a page from the allocator.
+  tmp = kalloc();
+  if (tmp == 0)
+    return -1;
+
+  acquire(&wait_lock); // protects p->parent; taken before p->lock, like kwait
+  for (p = proc; p < &proc[NPROC] && n < max; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED) {
+      tmp[n].pid = p->pid;
+      tmp[n].ppid = p->parent ? p->parent->pid : 0; // init has no parent
+      tmp[n].state = p->state;
+      tmp[n].sz = p->sz;
+      safestrcpy(tmp[n].name, p->name, sizeof(tmp[n].name));
+      n++;
+    }
+    release(&p->lock);
+  }
+  release(&wait_lock);
+
+  // copyout may block, so do it with no locks held.
+  if (n > 0 && copyout(cp->pagetable, cp->sz, uaddr, (char *)tmp,
+                       n * sizeof(struct pinfo)) < 0)
+    n = -1;
+
+  kfree(tmp);
+  return n;
 }

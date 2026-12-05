@@ -103,6 +103,7 @@ void            yield(void);
 int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
 int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
 void            procdump(void);
+int             kgetprocs(uint64, int);
 
 // swtch.S
 void            swtch(struct context*, struct context*);
@@ -183,10 +184,15 @@ void            virtio_disk_rw(struct buf *, int);
 void            virtio_disk_intr(void);
 
 uint get_ticks(void);
+uint random_100(void);
+
+int mlfq_timer_should_yield(void);
+
+void mlfq_age_processes(void);
 
 // number of elements in fixed-size array
 #define NELEM(x) (sizeof(x) / sizeof((x)[0]))
 
 #define QUEUE_HIGH 1
-#define QUEUE_MEDIUM 2
+#define QUEUE_MID 2
 #define QUEUE_LOW 3
