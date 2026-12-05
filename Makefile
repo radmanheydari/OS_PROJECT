@@ -57,17 +57,6 @@ MIN_QEMU_VERSION = 7.2
 
 CC = $(TOOLPREFIX)gcc
 
-# Scheduler selection
-SCHEDULER ?= RR
-
-ifeq ($(SCHEDULER),MLFQ)
-CFLAGS += -DSCHEDULER_MLFQ
-else ifeq ($(SCHEDULER),CFS)
-CFLAGS += -DSCHEDULER_CFS
-else
-CFLAGS += -DSCHEDULER_RR
-endif
-
 LD = $(TOOLPREFIX)ld
 OBJCOPY = $(TOOLPREFIX)objcopy
 OBJDUMP = $(TOOLPREFIX)objdump
@@ -92,6 +81,17 @@ CFLAGS += -fno-builtin-memcpy -Wno-main
 CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
 CFLAGS += -I.
 CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
+
+# Scheduler selection
+SCHEDULER ?= RR
+
+ifeq ($(SCHEDULER),MLFQ)
+CFLAGS += -DSCHEDULER_MLFQ
+else ifeq ($(SCHEDULER),CFS)
+CFLAGS += -DSCHEDULER_CFS
+else
+CFLAGS += -DSCHEDULER_RR
+endif
 
 # Disable PIE when possible (for Ubuntu 16.10 toolchain)
 ifneq ($(shell $(CC) -dumpspecs 2>/dev/null | grep -e '[^f]no-pie'),)
@@ -165,6 +165,7 @@ UPROGS=\
 	$U/_sync\
 	$U/_ps\
 	$U/_psfork\
+	$U/_mlfqtest\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)

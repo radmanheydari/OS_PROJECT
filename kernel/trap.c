@@ -82,8 +82,13 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2 && mlfq_timer_should_yield())
-    yield();
+  #ifdef SCHEDULER_MLFQ
+    if (which_dev == 2 && mlfq_timer_should_yield())
+      yield();
+  #else
+    if (which_dev == 2)
+      yield();
+  #endif
 
   prepare_return();
 
@@ -154,9 +159,14 @@ kerneltrap()
   }
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2 && myproc() != 0 &&
-      mlfq_timer_should_yield())
-    yield();
+  #ifdef SCHEDULER_MLFQ
+    if (which_dev == 2 && myproc() != 0 &&
+        mlfq_timer_should_yield())
+      yield();
+  #else
+    if (which_dev == 2 && myproc() != 0)
+      yield();
+  #endif
 
   // the yield() may have caused some traps to occur,
   // so restore trap registers for use by kernelvec.S's sepc instruction.
@@ -173,7 +183,9 @@ clockintr()
     wakeup(&ticks);
     release(&tickslock);
 
-    mlfq_age_processes();
+    #ifdef SCHEDULER_MLFQ
+      mlfq_age_processes();
+    #endif
   }
 
   w_stimecmp(r_time() + 1000000);

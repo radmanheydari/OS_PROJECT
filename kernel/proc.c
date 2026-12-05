@@ -4,6 +4,7 @@
 #include "riscv.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "pinfo.h"
 #include "defs.h"
 
 // MLFQ configuration
@@ -551,6 +552,7 @@ kwait(uint64 addr)
 void
 scheduler(void)
 {
+  #ifdef SCHEDULER_MLFQ
   struct proc *p;
   struct cpu *c = mycpu();
 
@@ -706,6 +708,41 @@ scheduler(void)
       asm volatile("wfi");
     }
   }
+  #else
+
+    // Default Round Robin scheduler.
+    struct proc *p;
+    struct cpu *c = mycpu();
+
+    c->proc = 0;
+
+    for (;;) {
+      intr_on();
+      intr_off();
+
+      int found = 0;
+
+      for (p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+
+        if (p->state == RUNNABLE) {
+          p->state = RUNNING;
+          c->proc = p;
+
+          swtch(&c->context, &p->context);
+
+          c->proc = 0;
+          found = 1;
+        }
+
+        release(&p->lock);
+      }
+
+      if (!found)
+        asm volatile("wfi");
+    }
+
+  #endif
 }
 
 // Switch to scheduler.  Must hold only p->lock
@@ -860,8 +897,11 @@ kkill(int pid)
     if (p->pid == pid) {
       p->killed = 1;
       if (p->state == SLEEPING) {
-        // Wake process from sleep().
-        p->state = RUNNABLE;
+          p->state = RUNNABLE;
+
+          p->queue_entry_time = get_ticks();
+          p->waiting_time = 0;
+          p->quantum_ticks = 0;
       }
       release(&p->lock);
       return 0;
@@ -980,6 +1020,10 @@ kgetprocs(uint64 uaddr, int max)
       tmp[n].state = p->state;
       tmp[n].sz = p->sz;
       safestrcpy(tmp[n].name, p->name, sizeof(tmp[n].name));
+      tmp[n].queue_level = p->queue_level;
+      tmp[n].waiting_time = p->waiting_time;
+      tmp[n].burst_time = p->burst_time;
+      tmp[n].confidence = p->confidence;
       n++;
     }
     release(&p->lock);
