@@ -122,3 +122,16 @@ sys_getprocs(void)
   argint(1, &max);
   return kgetprocs(addr, max);
 }
+
+// Set a process's Burst Time and Confidence scheduling hints.
+// A process may configure itself or one of its children.
+uint64
+sys_setmlfq(void)
+{
+  int pid, burst_time, confidence;
+
+  argint(0, &pid);
+  argint(1, &burst_time);
+  argint(2, &confidence);
+  return ksetmlfq(pid, burst_time, confidence);
+}

@@ -166,6 +166,7 @@ UPROGS=\
 	$U/_ps\
 	$U/_psfork\
 	$U/_mlfqtest\
+	$U/_mlfqstress\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)

@@ -23,6 +23,10 @@ random_init(void)
 
 static uint random_seed = 1;
 
+// Linear congruential generator: X(n+1) = (a * X(n) + c) mod m,
+// with a=1664525, c=1013904223, and m=2^32 (uint overflow).
+// The increment is odd and a is 1 modulo 4, satisfying the full-period
+// conditions for a power-of-two modulus.
 uint
 random_100(void)
 {
@@ -270,6 +274,34 @@ get_ticks(void)
   return ticks;
 }
 
+// Update the scheduling estimate for the calling process or one of its
+// children.  wait_lock protects p->parent and must be acquired before p->lock.
+int
+ksetmlfq(int pid, int burst_time, int confidence)
+{
+  struct proc *p;
+  struct proc *caller = myproc();
+
+  if (pid <= 0 || burst_time <= 0 || confidence < 0 || confidence > 100)
+    return -1;
+
+  acquire(&wait_lock);
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED && p->state != ZOMBIE && p->pid == pid &&
+        (p == caller || p->parent == caller)) {
+      p->burst_time = burst_time;
+      p->confidence = confidence;
+      release(&p->lock);
+      release(&wait_lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  release(&wait_lock);
+  return -1;
+}
+
 void
 mlfq_age_processes(void)
 {
@@ -404,8 +436,6 @@ kfork(void)
       np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
 
-  safestrcpy(np->name, p->name, sizeof(p->name));
-
   pid = np->pid;
 
   release(&np->lock);
@@ -416,6 +446,9 @@ kfork(void)
 
   acquire(&np->lock);
 
+  // Finish all child metadata initialization while the child is locked,
+  // before making it visible to the scheduler as RUNNABLE.
+  safestrcpy(np->name, p->name, sizeof(p->name));
   np->queue_level = 3;
   np->queue_entry_time = get_ticks();
   np->waiting_time = 0;

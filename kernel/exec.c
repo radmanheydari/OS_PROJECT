@@ -123,18 +123,22 @@ kexec(char *path, char **argv)
   // value, which goes in a0.
   p->trapframe->a1 = sp;
 
-  // Save program name for debugging.
+  // Save the program name and update shell scheduling metadata while
+  // holding p->lock.  Other CPUs may inspect these fields through getprocs().
   for (last = s = path; *s; s++)
     if (*s == '/')
       last = s + 1;
-  safestrcpy(p->name, last, sizeof(p->name));
 
+  acquire(&p->lock);
+  safestrcpy(p->name, last, sizeof(p->name));
   if (strncmp(p->name, "sh", 3) == 0) {
+    // The shell is an interactive process, so it starts in Queue 1.
     p->queue_level = QUEUE_HIGH;
     p->queue_entry_time = get_ticks();
     p->waiting_time = 0;
     p->quantum_ticks = 0;
   }
+  release(&p->lock);
 
   // Commit to the user image.
   oldpagetable = p->pagetable;
