@@ -135,3 +135,14 @@ sys_setmlfq(void)
   argint(2, &confidence);
   return ksetmlfq(pid, burst_time, confidence);
 }
+
+// Set a process's CFS nice value.
+uint64
+sys_setnice(void)
+{
+  int pid, nice;
+
+  argint(0, &pid);
+  argint(1, &nice);
+  return ksetnice(pid, nice);
+}

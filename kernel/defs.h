@@ -105,6 +105,9 @@ int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
 void            procdump(void);
 int             kgetprocs(uint64, int);
 int             ksetmlfq(int, int, int);
+int             ksetnice(int, int);
+int             cfs_timer_should_yield(void);
+void            cfs_advance_min_vruntime(uint64);
 
 // swtch.S
 void            swtch(struct context*, struct context*);

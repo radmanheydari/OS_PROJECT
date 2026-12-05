@@ -12,6 +12,9 @@ struct pinfo {
   uint waiting_time;
   int burst_time;
   int confidence;
+
+  int nice;
+  int weight;
 };
 
 #endif

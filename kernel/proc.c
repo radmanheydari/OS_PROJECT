@@ -12,6 +12,25 @@
 #define RR_QUANTUM 5
 #define AGING_THRESHOLD 800
 
+// CFS parameters from the project specification.  vruntime is stored with
+// 1024 fractional units per tick to avoid truncating small weight shares.
+#define CFS_TARGET_LATENCY 12
+#define CFS_MIN_GRANULARITY 2
+#define CFS_VRUNTIME_SCALE 1024ULL
+#define NICE_MIN (-20)
+#define NICE_MAX 19
+
+static const int cfs_nice_weights[40] = {
+  88761, 71755, 56483, 46273, 36291,
+  29154, 23254, 18705, 14949, 11916,
+  9548, 7620, 6100, 4904, 3906,
+  3121, 2501, 1991, 1586, 1277,
+  1024, 820, 655, 526, 423,
+  335, 272, 215, 172, 137,
+  110, 87, 70, 56, 45,
+  36, 29, 23, 18, 15
+};
+
 static struct spinlock random_lock;
 
 static void
@@ -47,6 +66,11 @@ struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
 
+// Monotonic lower bound used when a process is created or wakes up.
+// This lock is never held while acquiring a process lock.
+static struct spinlock cfs_min_lock;
+static uint64 cfs_min_vruntime;
+
 struct proc *initproc;
 
 int nextpid = 1;
@@ -54,6 +78,8 @@ struct spinlock pid_lock;
 
 extern void forkret(void);
 static void freeproc(struct proc *p);
+static uint64 cfs_min_vruntime_snapshot(void);
+static void cfs_place_entity(struct proc *p);
 
 extern char trampoline[]; // trampoline.S
 
@@ -91,6 +117,8 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+  initlock(&cfs_min_lock, "cfs_min_vruntime");
+  cfs_min_vruntime = 0;
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
@@ -165,12 +193,17 @@ found:
   p->pid = allocpid();
   p->state = USED;
 
-    p->burst_time = 2;
-    p->confidence = 50;
-    p->queue_level = 3;
-    p->queue_entry_time = 0;
-    p->waiting_time = 0;
-    p->quantum_ticks = 0;
+  p->burst_time = 2;
+  p->confidence = 50;
+  p->queue_level = 3;
+  p->queue_entry_time = 0;
+  p->waiting_time = 0;
+  p->quantum_ticks = 0;
+  p->nice = 0;
+  p->weight = 1024;
+  p->vruntime = cfs_min_vruntime_snapshot();
+  p->cfs_slice = CFS_MIN_GRANULARITY;
+  p->cfs_slice_ticks = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -222,6 +255,11 @@ freeproc(struct proc *p)
   p->burst_time = 2;
   p->confidence = 50;
   p->quantum_ticks = 0;
+  p->nice = 0;
+  p->weight = 1024;
+  p->vruntime = 0;
+  p->cfs_slice = CFS_MIN_GRANULARITY;
+  p->cfs_slice_ticks = 0;
 }
 
 // Create a user page table for a given process, with no user memory,
@@ -274,6 +312,44 @@ get_ticks(void)
   return ticks;
 }
 
+static int
+cfs_weight_for_nice(int nice)
+{
+  if (nice < NICE_MIN || nice > NICE_MAX)
+    return -1;
+  return cfs_nice_weights[nice - NICE_MIN];
+}
+
+static uint64
+cfs_min_vruntime_snapshot(void)
+{
+  uint64 value;
+
+  acquire(&cfs_min_lock);
+  value = cfs_min_vruntime;
+  release(&cfs_min_lock);
+  return value;
+}
+
+void
+cfs_advance_min_vruntime(uint64 value)
+{
+  acquire(&cfs_min_lock);
+  if (value > cfs_min_vruntime)
+    cfs_min_vruntime = value;
+  release(&cfs_min_lock);
+}
+
+// Called with p->lock held.  A newly runnable entity must not be placed
+// behind the current CFS timeline after a long sleep or late fork.
+static void
+cfs_place_entity(struct proc *p)
+{
+  uint64 floor = cfs_min_vruntime_snapshot();
+  if (p->vruntime < floor)
+    p->vruntime = floor;
+}
+
 // Update the scheduling estimate for the calling process or one of its
 // children.  wait_lock protects p->parent and must be acquired before p->lock.
 int
@@ -299,6 +375,33 @@ ksetmlfq(int pid, int burst_time, int confidence)
     release(&p->lock);
   }
   release(&wait_lock);
+  return -1;
+}
+
+// Change the nice value and corresponding CFS weight of a live process.
+// The assignment does not restrict callers to their own children, so any
+// existing non-zombie PID may be updated.
+int
+ksetnice(int pid, int nice)
+{
+  struct proc *p;
+  int weight = cfs_weight_for_nice(nice);
+
+  if (pid <= 0 || weight < 0)
+    return -1;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED && p->state != ZOMBIE && p->pid == pid) {
+      p->nice = nice;
+      p->weight = weight;
+      p->cfs_slice = CFS_MIN_GRANULARITY;
+      p->cfs_slice_ticks = 0;
+      release(&p->lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
   return -1;
 }
 
@@ -358,6 +461,32 @@ mlfq_timer_should_yield(void)
   return should_yield;
 }
 
+// Account one timer tick using the CFS virtual-runtime formula:
+// vruntime += delta_t * 1024 / weight.  The fixed-point scale keeps
+// fractional progress for high-weight (negative nice) processes.
+int
+cfs_timer_should_yield(void)
+{
+  struct proc *p = myproc();
+  int should_yield = 0;
+
+  if (p == 0)
+    return 0;
+
+  acquire(&p->lock);
+  if (p->state == RUNNING) {
+    uint64 increment = (1024ULL * CFS_VRUNTIME_SCALE +
+                        (uint64)p->weight / 2) / (uint64)p->weight;
+    p->vruntime += increment;
+    p->cfs_slice_ticks++;
+    if (p->cfs_slice_ticks >= p->cfs_slice)
+      should_yield = 1;
+  }
+  release(&p->lock);
+
+  return should_yield;
+}
+
 // Set up first user process.
 void
 userinit(void)
@@ -408,6 +537,8 @@ int
 kfork(void)
 {
   int i, pid;
+  int child_nice, child_weight;
+  uint64 child_vruntime;
   struct proc *np;
   struct proc *p = myproc();
 
@@ -438,6 +569,13 @@ kfork(void)
 
   pid = np->pid;
 
+  // Like Unix process priority, nice is inherited by forked children.
+  acquire(&p->lock);
+  child_nice = p->nice;
+  child_weight = p->weight;
+  child_vruntime = p->vruntime;
+  release(&p->lock);
+
   release(&np->lock);
 
   acquire(&wait_lock);
@@ -453,6 +591,12 @@ kfork(void)
   np->queue_entry_time = get_ticks();
   np->waiting_time = 0;
   np->quantum_ticks = 0;
+  np->nice = child_nice;
+  np->weight = child_weight;
+  np->vruntime = child_vruntime;
+  cfs_place_entity(np);
+  np->cfs_slice = CFS_MIN_GRANULARITY;
+  np->cfs_slice_ticks = 0;
 
   np->state = RUNNABLE;
 
@@ -741,6 +885,69 @@ scheduler(void)
       asm volatile("wfi");
     }
   }
+  #elif defined(SCHEDULER_CFS)
+  struct proc *p;
+  struct cpu *c = mycpu();
+
+  c->proc = 0;
+  for (;;) {
+    intr_on();
+    intr_off();
+
+    struct proc *selected = 0;
+    uint64 min_vruntime = ~0ULL;
+    uint64 best_vruntime = ~0ULL;
+    uint64 total_weight = 0;
+
+    // Consider both runnable and currently running entities when computing
+    // the scheduling period's total weight.  Select the runnable process
+    // with the smallest vruntime; break ties by lower PID.
+    for (p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE || p->state == RUNNING) {
+        if (p->weight > 0)
+          total_weight += (uint64)p->weight;
+        if (p->vruntime < min_vruntime)
+          min_vruntime = p->vruntime;
+        if (p->state == RUNNABLE &&
+            (selected == 0 || p->vruntime < best_vruntime ||
+             (p->vruntime == best_vruntime && p->pid < selected->pid))) {
+          selected = p;
+          best_vruntime = p->vruntime;
+        }
+      }
+      release(&p->lock);
+    }
+
+    if (min_vruntime != ~0ULL)
+      cfs_advance_min_vruntime(min_vruntime);
+
+    if (selected != 0) {
+      acquire(&selected->lock);
+      if (selected->state == RUNNABLE) {
+        uint64 slice;
+        if (total_weight == 0)
+          total_weight = (uint64)selected->weight;
+        slice = ((uint64)CFS_TARGET_LATENCY *
+                 (uint64)selected->weight + total_weight / 2) /
+                total_weight;
+        if (slice < CFS_MIN_GRANULARITY)
+          slice = CFS_MIN_GRANULARITY;
+
+        selected->cfs_slice = (int)slice;
+        selected->cfs_slice_ticks = 0;
+        selected->state = RUNNING;
+        c->proc = selected;
+
+        swtch(&c->context, &selected->context);
+
+        c->proc = 0;
+      }
+      release(&selected->lock);
+    } else {
+      asm volatile("wfi");
+    }
+  }
   #else
 
     // Default Round Robin scheduler.
@@ -903,6 +1110,7 @@ wakeup(void *chan)
       // If this waiting process has gotten so far as to actually
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
+        cfs_place_entity(p);
         p->state = RUNNABLE;
 
         p->queue_entry_time = get_ticks();
@@ -930,6 +1138,7 @@ kkill(int pid)
     if (p->pid == pid) {
       p->killed = 1;
       if (p->state == SLEEPING) {
+          cfs_place_entity(p);
           p->state = RUNNABLE;
 
           p->queue_entry_time = get_ticks();
@@ -1020,7 +1229,12 @@ procdump(void)
       state = states[p->state];
     else
       state = "???";
-    printk("%d %s %s", p->pid, state, p->name);
+    #ifdef SCHEDULER_CFS
+      printk("%d %s %s nice=%d weight=%d vruntime=%ld",
+             p->pid, state, p->name, p->nice, p->weight, p->vruntime);
+    #else
+      printk("%d %s %s", p->pid, state, p->name);
+    #endif
     printk("\n");
   }
 }
@@ -1057,6 +1271,8 @@ kgetprocs(uint64 uaddr, int max)
       tmp[n].waiting_time = p->waiting_time;
       tmp[n].burst_time = p->burst_time;
       tmp[n].confidence = p->confidence;
+      tmp[n].nice = p->nice;
+      tmp[n].weight = p->weight;
       n++;
     }
     release(&p->lock);

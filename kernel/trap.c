@@ -85,6 +85,9 @@ usertrap(void)
   #ifdef SCHEDULER_MLFQ
     if (which_dev == 2 && mlfq_timer_should_yield())
       yield();
+  #elif defined(SCHEDULER_CFS)
+    if (which_dev == 2 && cfs_timer_should_yield())
+      yield();
   #else
     if (which_dev == 2)
       yield();
@@ -162,6 +165,10 @@ kerneltrap()
   #ifdef SCHEDULER_MLFQ
     if (which_dev == 2 && myproc() != 0 &&
         mlfq_timer_should_yield())
+      yield();
+  #elif defined(SCHEDULER_CFS)
+    if (which_dev == 2 && myproc() != 0 &&
+        cfs_timer_should_yield())
       yield();
   #else
     if (which_dev == 2 && myproc() != 0)

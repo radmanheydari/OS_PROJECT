@@ -90,6 +90,13 @@ struct proc {
 
   int quantum_ticks;
 
+  // Completely Fair Scheduler (CFS) state.
+  int nice;
+  int weight;
+  uint64 vruntime;
+  int cfs_slice;
+  int cfs_slice_ticks;
+
   struct spinlock lock;
 
   // p->lock must be held when using these:
